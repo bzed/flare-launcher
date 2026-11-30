@@ -28,6 +28,10 @@ const GAME_POLL_INTERVAL: Duration = Duration::from_millis(500);
 #[serde(rename_all = "camelCase")]
 pub struct LaunchRequest {
   server_id: String,
+  /// The mods the interface checked against the server just before connecting. Takes the place of the list's mods,
+  /// which a refresh in between could have made older than the ones already downloaded.
+  #[serde(default)]
+  mod_ids: Option<Vec<u64>>,
   dayz_dir: Option<String>,
   profile_name: Option<String>,
   password: Option<String>,
@@ -161,14 +165,15 @@ fn game_command(install: &Install, args: &[String]) -> Command {
 // Async so linking the mods and starting the game happen off the window's thread.
 #[tauri::command(async)]
 pub fn launch(cache: State<'_, ServerCache>, request: LaunchRequest) -> Result<()> {
-  let (ip, game_port, mod_ids) = {
+  let (ip, game_port, listed) = {
     let servers = cache.0.read().unwrap();
     let server = servers
       .get(&request.server_id)
       .ok_or_else(|| text!("That server is no longer in the list. Refresh and try again."))?;
-    let mod_ids: Vec<u64> = server.mods.iter().map(|m| m.steam_workshop_id).collect();
-    (server.row.ip.clone(), server.row.game_port, mod_ids)
+    (server.row.ip.clone(), server.row.game_port, server.mods.clone())
   };
+  // The mods the interface checked against the server moments ago; when it didn't send them, what the list has.
+  let mod_ids = request.mod_ids.unwrap_or_else(|| listed.iter().map(|m| m.steam_workshop_id).collect());
 
   let install = steam::locate(request.dayz_dir.as_deref())
     .ok_or_else(|| text!("DayZ wasn't found. Set the DayZ folder in Settings."))?;
