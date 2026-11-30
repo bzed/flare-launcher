@@ -164,6 +164,11 @@ export async function serverMods(id: string): Promise<Mod[]> {
   return mods.get(id) ?? [];
 }
 
+/** The browser can't query a server, so the list's mods stand in for its answer. */
+export async function refreshServerMods(id: string): Promise<Mod[]> {
+  return serverMods(id);
+}
+
 // Only the desktop app can ping servers, look up their countries or find DayZ. The browser makes them up, the same
 // for a server every time, so every screen can be worked on with something like what players see.
 

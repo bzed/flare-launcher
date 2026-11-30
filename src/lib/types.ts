@@ -117,6 +117,9 @@ export type Install = {
 
 export type LaunchRequest = {
   serverId: string;
+  /** The mods checked against the server just before connecting, so a list refresh in between can't substitute
+   * older ones. `null` to use what the server list has. */
+  modIds: number[] | null;
   dayzDir: string | null;
   profileName: string | null;
   password: string | null;

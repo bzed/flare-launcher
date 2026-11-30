@@ -41,6 +41,11 @@ export const backend = {
   serverMods: (id: string): Promise<Mod[]> =>
     isPreview ? preview().then((p) => p.serverMods(id)) : invoke("server_mods", { id }),
 
+  /** Asks the server for the mods it runs right now and updates the stored list. Falls back to what the list has
+   * when the server doesn't answer. */
+  refreshServerMods: (id: string): Promise<Mod[]> =>
+    isPreview ? preview().then((p) => p.refreshServerMods(id)) : invoke("refresh_server_mods", { id }),
+
   pingServers: (ids: string[]): Promise<Ping[]> =>
     isPreview ? preview().then((p) => p.pingServers(ids)) : invoke("ping_servers", { ids }),
 

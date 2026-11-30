@@ -462,7 +462,8 @@ export function App() {
           outdated: [],
         };
         setJob({ ...job, phase: "checking" });
-        const mods = await backend.serverMods(server.id);
+        // Asked live, as the list's mods can be minutes old; when the server doesn't answer, it's what the list has.
+        const mods = await backend.refreshServerMods(server.id);
         const ids = mods.map((mod) => mod.steamWorkshopId);
         const check = await backend.installedMods(settings.dayzDir, ids);
         const installed = new Set(check.installed);
@@ -504,6 +505,8 @@ export function App() {
         showGameStart(start);
         await backend.launch({
           serverId: server.id,
+          // What was checked above, so a list refresh during the download can't pass older mods to the game.
+          modIds: ids,
           dayzDir: settings.dayzDir || null,
           profileName: settings.profileName || null,
           password: password || null,
