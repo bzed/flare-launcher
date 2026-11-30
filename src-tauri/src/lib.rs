@@ -101,6 +101,7 @@ pub fn run() {
     .invoke_handler(tauri::generate_handler![
       servers::fetch_servers,
       servers::server_mods,
+      servers::refresh_server_mods,
       query::ping_servers,
       lan::search_lan,
       lan::query_servers,

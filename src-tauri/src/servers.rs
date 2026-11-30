@@ -525,6 +525,41 @@ pub fn server_mods(cache: State<'_, ServerCache>, id: String) -> Result<Vec<Mod>
     .ok_or_else(|| text!("That server is no longer in the list. Refresh and try again.").into())
 }
 
+/// Asks a server which mods it runs right now, and stores its answer in place of the list's, which can be minutes
+/// old. A server that doesn't answer keeps the list's mods. Returns the mods to connect with.
+///
+/// A reply of no mods counts: a server that has dropped them all must not be joined with the mods the list still
+/// gives it.
+pub async fn refresh_mods(cache: &ServerCache, id: &str) -> Result<Vec<Mod>> {
+  let (stored, addr) = {
+    let servers = cache.0.read().unwrap();
+    let server =
+      servers.get(id).ok_or_else(|| text!("That server is no longer in the list. Refresh and try again."))?;
+    let addr = format!("{}:{}", server.row.ip, server.row.query_port).parse().ok();
+    (server.mods.clone(), addr)
+  };
+  let live = match addr {
+    Some(addr) => crate::query::a2s_mods(addr).await,
+    None => None,
+  };
+  match live {
+    Some(live) => {
+      let mut servers = cache.0.write().unwrap();
+      if let Some(server) = servers.get_mut(id) {
+        server.mods = live.clone();
+        server.row.mod_count = live.len();
+      }
+      Ok(live)
+    }
+    None => Ok(stored),
+  }
+}
+
+#[tauri::command]
+pub async fn refresh_server_mods(cache: State<'_, ServerCache>, id: String) -> Result<Vec<Mod>> {
+  refresh_mods(&cache, &id).await
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -727,5 +762,113 @@ mod tests {
     ]}"#;
     let servers = parse_list(body).unwrap();
     assert!(!servers["1.2.3.4:2303"].row.first_person_only && servers["5.6.7.8:2303"].row.first_person_only);
+  }
+
+  /// A server on the local network that answers one A2S_RULES query with `reply`, or holds its port and stays
+  /// silent. Returns the port it listens on.
+  async fn fake_server(reply: Option<Vec<u8>>) -> u16 {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+      if let Some(reply) = reply {
+        let mut buf = [0u8; 512];
+        let (_, peer) = socket.recv_from(&mut buf).await.unwrap();
+        socket.send_to(&reply, peer).await.unwrap();
+      } else {
+        std::future::pending::<()>().await;
+      }
+    });
+    port
+  }
+
+  /// An A2S_RULES reply in the format DayZ uses: each mod's hash, Workshop id and name packed into one escaped
+  /// binary blob, carried by a numbered rule (see [`crate::query`]).
+  fn rules_reply(mods: &[(u32, &str, u32)]) -> Vec<u8> {
+    let mut blob = vec![2, 0];
+    blob.extend_from_slice(&0u16.to_le_bytes()); // no DLCs
+    blob.push(mods.len() as u8);
+    for &(id, name, hash) in mods {
+      blob.extend_from_slice(&hash.to_le_bytes());
+      blob.push(0x04);
+      blob.extend_from_slice(&id.to_le_bytes());
+      blob.push(name.len() as u8);
+      blob.extend_from_slice(name.as_bytes());
+    }
+    let mut escaped = Vec::new();
+    for &byte in &blob {
+      match byte {
+        0x00 => escaped.extend_from_slice(&[0x01, 0x02]),
+        0x01 => escaped.extend_from_slice(&[0x01, 0x01]),
+        0xFF => escaped.extend_from_slice(&[0x01, 0x03]),
+        other => escaped.push(other),
+      }
+    }
+    let mut reply = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x45];
+    reply.extend_from_slice(&1u16.to_le_bytes()); // one rule
+    reply.extend_from_slice(&[0x01, 0x01, 0x00]); // key 0x0101, null-terminated
+    reply.extend_from_slice(&escaped);
+    reply.push(0);
+    reply
+  }
+
+  /// A listed server at `ip:queryPort` running `mods`, as the server list stores one.
+  fn stored_server(id: &str, mods: Vec<Mod>) -> StoredServer {
+    let info = Info {
+      name: "Home".into(),
+      map: "chernarusplus".into(),
+      version: "1.30.164200".into(),
+      game_port: Some(2302),
+      ..Info::default()
+    };
+    from_query(id.parse().unwrap(), info, mods).unwrap()
+  }
+
+  #[tokio::test]
+  async fn asks_the_server_for_its_mods_and_updates_the_cache() {
+    let port = fake_server(Some(rules_reply(&[(1559212036, "Community Framework", 0xF425_9D21)]))).await;
+    let id = format!("127.0.0.1:{port}");
+    let stale = vec![Mod { name: "Old mod".into(), steam_workshop_id: 111111 }];
+    let cache = ServerCache::default();
+    cache.remember(vec![stored_server(&id, stale)]);
+
+    let live = refresh_mods(&cache, &id).await.unwrap();
+    let expected = vec![Mod { name: "Community Framework".into(), steam_workshop_id: 1559212036 }];
+    assert_eq!(live, expected);
+    let stored = cache.0.read().unwrap().get(&id).cloned().unwrap();
+    assert_eq!(stored.mods, expected);
+    assert_eq!(stored.row.mod_count, 1);
+  }
+
+  #[tokio::test]
+  async fn falls_back_to_the_stored_mods_when_the_server_doesnt_answer() {
+    let port = fake_server(None).await;
+    let id = format!("127.0.0.1:{port}");
+    let stale = vec![Mod { name: "Old mod".into(), steam_workshop_id: 111111 }];
+    let cache = ServerCache::default();
+    cache.remember(vec![stored_server(&id, stale.clone())]);
+
+    assert_eq!(refresh_mods(&cache, &id).await.unwrap(), stale);
+    let stored = cache.0.read().unwrap().get(&id).cloned().unwrap();
+    assert_eq!(stored.mods, stale);
+  }
+
+  #[tokio::test]
+  async fn accepts_an_empty_mod_list_from_a_vanilla_server() {
+    let port = fake_server(Some(rules_reply(&[]))).await;
+    let id = format!("127.0.0.1:{port}");
+    let stale = vec![Mod { name: "Old mod".into(), steam_workshop_id: 111111 }];
+    let cache = ServerCache::default();
+    cache.remember(vec![stored_server(&id, stale)]);
+
+    assert_eq!(refresh_mods(&cache, &id).await.unwrap(), Vec::<Mod>::new());
+    let stored = cache.0.read().unwrap().get(&id).cloned().unwrap();
+    assert_eq!(stored.mods, Vec::<Mod>::new());
+    assert_eq!(stored.row.mod_count, 0);
+  }
+
+  #[tokio::test]
+  async fn refreshing_an_unknown_server_errors() {
+    let cache = ServerCache::default();
+    assert!(refresh_mods(&cache, "1.2.3.4:2303").await.is_err());
   }
 }
